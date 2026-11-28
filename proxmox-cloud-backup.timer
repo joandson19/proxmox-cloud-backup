@@ -1,0 +1,10 @@
+[Unit]
+Description=Processar fila de backups externos do Proxmox
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=5min
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target
