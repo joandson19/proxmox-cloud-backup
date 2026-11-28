@@ -1,0 +1,13 @@
+[Unit]
+Description=Proxmox Cloud Backup Worker
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+ExecStart=/usr/local/sbin/proxmox-cloud-backup run
+TimeoutStartSec=infinity
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
