@@ -1,0 +1,10 @@
+
+# Local credentials and runtime files
+rclone.conf
+.env
+*.bak
+*.log
+*.pyc
+__pycache__/
+settings.json.*
+proxmox-cloud-backup.v*
