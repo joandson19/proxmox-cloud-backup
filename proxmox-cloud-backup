@@ -1,0 +1,530 @@
+#!/usr/bin/python3
+import fcntl
+import shutil
+import hashlib
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+BASE = Path('/var/lib/proxmox-cloud-backup')
+QUEUE = BASE / 'queue'
+FAILED = BASE / 'failed'
+CONF = Path('/etc/proxmox-cloud-backup/settings.json')
+RCLONE = ['rclone', '--config', '/etc/proxmox-cloud-backup/rclone.conf', '--mega-use-https']
+PATTERN = re.compile(r'vzdump-(?:qemu-\d+-.+\.vma|lxc-\d+-.+\.tar)(?:\.(?:zst|gz|lzo))?')
+
+def settings():
+    s = json.loads(CONF.read_text())
+
+    for key in (
+        'verify_download',
+        'remote_hard_delete',
+        'remote_prune_dry_run',
+        'protect_pending'
+    ):
+        if type(s.get(key)) is not bool:
+            raise ValueError(f'Configuracao invalida: {key}')
+
+    for key in (
+        'remote_keep_last',
+        'minimum_free_mib'
+    ):
+        if type(s.get(key)) is not int or s[key] < 0:
+            raise ValueError(f'Configuracao invalida: {key}')
+
+    if (
+        type(s.get('operation_timeout')) is not int
+        or s['operation_timeout'] <= 0
+    ):
+        raise ValueError('operation_timeout invalido')
+
+    for key in ('include_vmids', 'exclude_vmids'):
+        values = s.get(key, [])
+        if not isinstance(values, list) or any(
+            type(v) is not int or v <= 0 for v in values
+        ):
+            raise ValueError(f'Configuracao invalida: {key}')
+
+    remote = s.get('remote', '')
+    if not isinstance(remote, str) or ':' not in remote:
+        raise ValueError('Destino remoto invalido')
+
+    remote_name, remote_path = remote.split(':', 1)
+
+    if not remote_name or not remote_path.strip('/'):
+        raise ValueError('Destino remoto nao pode ser a raiz')
+
+    if any(
+        part in ('.', '..')
+        for part in remote_path.split('/')
+    ):
+        raise ValueError('Caminho remoto invalido')
+
+    interval = s.get('remote_command_interval', 3)
+
+    if type(interval) not in (int, float) or not 3 <= interval <= 300:
+        raise ValueError('remote_command_interval invalido')
+
+    return s
+
+def guest_allowed(filename, s):
+    match = re.match(r'^vzdump-(?:lxc|qemu)-(\d+)-', filename)
+
+    if not match:
+        return False
+
+    vmid = int(match.group(1))
+    include = s.get('include_vmids', [])
+    exclude = s.get('exclude_vmids', [])
+
+    return vmid not in exclude and (
+        not include or vmid in include
+    )
+
+
+def protect_source(source, s):
+    if not s.get('protect_pending', False):
+        return source
+
+    directory = source.parent / '.proxmox-cloud-backup' / 'pending'
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+    target = directory / source.name
+
+    try:
+        os.link(source, target)
+    except FileExistsError:
+        if not os.path.samefile(source, target):
+            raise RuntimeError('Hard link existente aponta para outro arquivo')
+
+    print(f'Backup protegido: {target}', flush=True)
+    return target
+
+
+def release_source(entry):
+    protected = entry.get('protected_path')
+
+    if not protected:
+        return
+
+    p = Path(protected)
+
+    if p.parent.name != 'pending':
+        raise RuntimeError('Diretorio de protecao invalido')
+
+    if p.parent.parent.name != '.proxmox-cloud-backup':
+        raise RuntimeError('Caminho de protecao invalido')
+
+    p.unlink(missing_ok=True)
+
+    print(f'Protecao local liberada: {p}', flush=True)
+
+
+def enqueue(source):
+    p = Path(source).resolve(strict=True)
+    if not p.is_file() or not PATTERN.fullmatch(p.name):
+        raise ValueError(f'Arquivo de backup não reconhecido: {p}')
+    s = settings()
+    if not guest_allowed(p.name, s):
+        print(f'Backup ignorado pelo filtro: {p.name}', flush=True)
+        return
+
+    node = s['node'] or socket.gethostname().split('.')[0]
+    if not re.fullmatch(r'[A-Za-z0-9_.-]+', node) or node in ('.', '..'):
+        raise ValueError('Identificador de nó inválido')
+    stat = p.stat()
+    entry = {'path': str(p), 'size': stat.st_size, 'mtime_ns': stat.st_mtime_ns,
+             'dest': f"{s['remote'].rstrip('/')}/{node}/{p.name}"}
+    key = hashlib.sha256(str(p).encode()).hexdigest()
+
+    if (QUEUE / (key + '.json')).exists():
+        print(f'Backup ja enfileirado: {p}', flush=True)
+        return
+
+    protected = protect_source(p, s)
+
+    if protected != p:
+        entry['original_path'] = str(p)
+        entry['protected_path'] = str(protected)
+        entry['path'] = str(protected)
+    with tempfile.NamedTemporaryFile(mode='w', dir=QUEUE, prefix='.tmp-', delete=False) as f:
+        json.dump(entry, f)
+        f.flush()
+        os.fsync(f.fileno())
+        name = f.name
+    os.replace(name, QUEUE / (key + '.json'))
+    print(f'Enfileirado: {p}', flush=True)
+
+def digest(stream):
+    h = hashlib.sha256()
+    for block in iter(lambda: stream.read(1024 * 1024), b''):
+        h.update(block)
+    return h.hexdigest()
+
+
+
+def remote_command(args, s, capture=False, timeout=None):
+    interval = max(0, float(s.get('remote_command_interval', 3)))
+    last = getattr(remote_command, 'last_call', 0)
+    remaining = interval - (time.monotonic() - last)
+
+    if remaining > 0:
+        time.sleep(remaining)
+
+    remote_command.last_call = time.monotonic()
+
+    cmd = RCLONE + [
+        '--contimeout', '30s',
+        '--timeout', '2m',
+        '--retries', '2',
+        '--retries-sleep', '30s'
+    ] + args
+
+    try:
+        return subprocess.run(
+            cmd,
+            check=True,
+            stdout=subprocess.PIPE if capture else None,
+            timeout=timeout or s.get('operation_timeout', 7200)
+        ).stdout
+    finally:
+        remote_command.last_call = time.monotonic()
+
+
+def remote_list(parent, s):
+    items = json.loads(remote_command(
+        ['lsjson', parent, '--files-only'],
+        s, capture=True, timeout=300
+    ))
+
+    names = [item['Name'] for item in items]
+
+    if len(names) != len(set(names)):
+        raise RuntimeError('Arquivos remotos duplicados')
+
+    return {item['Name']: item for item in items}
+
+
+def prune_remote(entry, s):
+    keep = s.get('remote_keep_last', 0)
+
+    if type(keep) is not int or keep < 0:
+        raise ValueError('remote_keep_last invalido')
+
+    if keep == 0:
+        return
+
+    pattern = re.compile(
+        r'vzdump-(lxc|qemu)-(\d+)-'
+        r'(\d{4}_\d{2}_\d{2}-\d{2}_\d{2}_\d{2})'
+        r'\.(tar|vma)(?:\.(zst|gz|lzo))?'
+    )
+
+    parent, current = entry['dest'].rsplit('/', 1)
+    match = pattern.fullmatch(current)
+
+    if not match:
+        raise RuntimeError('Nome de backup invalido')
+
+    guest_type, vmid = match.group(1, 2)
+    items = remote_list(parent, s)
+    candidates = []
+
+    for name in items:
+        m = pattern.fullmatch(name)
+
+        if not m:
+            continue
+
+        if m.group(1, 2) != (guest_type, vmid):
+            continue
+
+        if m.group(4) != (
+            'tar' if guest_type == 'lxc' else 'vma'
+        ):
+            continue
+
+        candidates.append((m.group(3), name))
+
+    candidates.sort(reverse=True)
+
+    if not candidates or candidates[0][1] != current:
+        print('Retencao ignorada: backup fora de ordem',
+              flush=True)
+        return
+
+    if current + '.sha256' not in items:
+        raise RuntimeError('Checksum remoto ausente')
+
+    if items[current]['Size'] != entry['size']:
+        raise RuntimeError('Tamanho remoto divergente')
+
+    print(
+        f'Retencao: {guest_type} {vmid}, '
+        f'encontrados={len(candidates)}, manter={keep}',
+        flush=True
+    )
+
+    for _, name in candidates[keep:]:
+        if name == current:
+            raise RuntimeError('Protecao do backup atual')
+
+        for filename in (name, name + '.sha256'):
+            if filename not in items:
+                continue
+
+            dest = f'{parent}/{filename}'
+
+            if s.get('remote_prune_dry_run', True):
+                print(f'SIMULACAO: excluiria {dest}',
+                      flush=True)
+                continue
+
+            args = ['deletefile', dest, '--log-level', 'INFO']
+
+            if s.get('remote_hard_delete', False):
+                args.append('--mega-hard-delete')
+
+            remote_command(args, s, timeout=300)
+
+            print(f'Backup antigo excluido: {dest}',
+                  flush=True)
+
+
+def check_capacity(entry, s):
+    parent, filename = entry['dest'].rsplit('/', 1)
+
+    remote_command(['mkdir', parent], s, timeout=300)
+
+    items = remote_list(parent, s)
+
+    if filename in items:
+        if items[filename]['Size'] != entry['size']:
+            raise RuntimeError(
+                'Arquivo remoto existente com tamanho divergente'
+            )
+
+        required = 4096
+        print(
+            'Backup ja existente; sem novo upload integral',
+            flush=True
+        )
+    else:
+        required = entry['size'] + 4096
+
+    remote = s['remote'].split(':', 1)[0] + ':'
+
+    quota = json.loads(remote_command(
+        ['about', remote, '--json'],
+        s, capture=True, timeout=300
+    ))
+
+    free = quota.get('free')
+
+    if type(free) is not int or free < 0:
+        raise RuntimeError(
+            'Nao foi possivel consultar espaco remoto'
+        )
+
+    reserve = max(
+        0, int(s.get('minimum_free_mib', 256))
+    ) * 1024 * 1024
+
+    print(
+        f'Capacidade MEGA: livre={free / 1073741824:.2f} GiB, '
+        f'necessario={required / 1073741824:.2f} GiB',
+        flush=True
+    )
+
+    if free < required + reserve:
+        raise RuntimeError('Espaco insuficiente no MEGA')
+
+
+def upload(entry, s):
+    p = Path(entry['path'])
+    dest = entry['dest']
+    parent, filename = dest.rsplit('/', 1)
+
+    def validate_local():
+        st = p.stat()
+        if (
+            st.st_size != entry['size']
+            or st.st_mtime_ns != entry['mtime_ns']
+        ):
+            raise RuntimeError('Arquivo local alterado')
+
+    validate_local()
+
+    node = s['node'] or socket.gethostname().split('.')[0]
+
+    if not re.fullmatch(r'[A-Za-z0-9_.-]+', node) or node in ('.', '..'):
+        raise RuntimeError('Identificador de no invalido')
+
+    expected = f"{s['remote'].rstrip('/')}/{node}/{p.name}"
+
+    if dest != expected or not PATTERN.fullmatch(p.name):
+        raise RuntimeError('Destino da fila divergente da configuracao')
+
+    local_free = shutil.disk_usage(p.parent).free
+
+    if local_free < 1024 ** 3:
+        print('ALERTA: menos de 1 GiB livre no storage local',
+              file=sys.stderr, flush=True)
+
+    check_capacity(entry, s)
+
+    print(f'Calculando SHA-256 local: {filename}',
+          flush=True)
+
+    with p.open('rb') as f:
+        checksum = digest(f)
+
+    validate_local()
+
+    print(f'SHA-256: {checksum}', flush=True)
+    print(f'Iniciando envio: {filename}', flush=True)
+
+    remote_command([
+        'copyto', str(p), dest,
+        '--size-only', '--immutable',
+        '--transfers', '1',
+        '--checkers', '2',
+        '--bwlimit', s['bwlimit'],
+        '--stats', '30s',
+        '--stats-log-level', 'NOTICE',
+        '--log-level', 'INFO'
+    ], s)
+
+    validate_local()
+
+    items = remote_list(parent, s)
+
+    if filename not in items:
+        raise RuntimeError('Backup remoto ausente')
+
+    if items[filename]['Size'] != entry['size']:
+        raise RuntimeError('Tamanho remoto divergente')
+
+    print('Tamanho remoto confirmado', flush=True)
+
+    checksum_data = f'{checksum}  {filename}\n'
+    checksum_name = filename + '.sha256'
+
+    if checksum_name in items:
+        remote_checksum = remote_command(
+            ['cat', dest + '.sha256'],
+            s, capture=True, timeout=300
+        )
+
+        if remote_checksum != checksum_data.encode():
+            raise RuntimeError(
+                'SHA-256 remoto divergente: '
+                'backup preservado e retencao bloqueada'
+            )
+
+        print('SHA-256 existente confirmado; reenvio dispensado',
+              flush=True)
+
+    else:
+        with tempfile.TemporaryDirectory(dir=BASE) as tmp:
+            checksum_file = Path(tmp) / checksum_name
+            checksum_file.write_text(checksum_data)
+
+            remote_command([
+                'copyto', str(checksum_file),
+                dest + '.sha256',
+                '--immutable',
+                '--log-level', 'INFO'
+            ], s, timeout=300)
+
+        remote_checksum = remote_command(
+            ['cat', dest + '.sha256'],
+            s, capture=True, timeout=300
+        )
+
+        if remote_checksum != checksum_data.encode():
+            raise RuntimeError('Checksum remoto divergente')
+
+    print('Arquivo SHA-256 remoto confirmado', flush=True)
+
+    if s.get('verify_download', False):
+        print('Iniciando verificacao integral', flush=True)
+
+        remote_command([
+            'check', str(p.parent), parent,
+            '--include', '/' + filename,
+            '--download', '--one-way',
+            '--checkers', '1',
+            '--bwlimit', s['bwlimit'],
+            '--stats', '30s',
+            '--stats-log-level', 'NOTICE',
+            '--log-level', 'INFO'
+        ], s)
+
+        print('Verificacao integral concluida', flush=True)
+    else:
+        print('Verificacao por tamanho concluida; '
+              'download integral desabilitado', flush=True)
+
+    validate_local()
+
+    prune_remote(entry, s)
+
+    print(f'Upload concluído: {dest}', flush=True)
+
+
+def work():
+    with (BASE / 'worker.lock').open('w') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        failed = False
+        s = settings()
+        for job in sorted(QUEUE.glob('*.json'), key=lambda p: p.stat().st_mtime):
+            try:
+                entry = json.loads(job.read_text())
+                source = Path(entry['path'])
+
+                if not guest_allowed(source.name, s):
+                    print(
+                        f'Fila: backup ignorado pelo filtro: {source.name}',
+                        flush=True
+                    )
+                    os.replace(job, FAILED / job.name)
+                    continue
+
+                try:
+                    source.stat()
+                except FileNotFoundError:
+                    print(
+                        f'ERRO: backup local ausente: {source}',
+                        file=sys.stderr, flush=True
+                    )
+                    os.replace(job, FAILED / job.name)
+                    failed = True
+                    continue
+
+                upload(entry, s)
+                release_source(entry)
+                job.unlink()
+            except Exception as e:
+                failed = True
+                print(f'ERRO {job.name}: {e}', file=sys.stderr, flush=True)
+        return int(failed)
+
+if __name__ == '__main__':
+    if len(sys.argv) == 2 and sys.argv[1] == 'run':
+        sys.exit(work())
+    if len(sys.argv) == 3 and sys.argv[1] == 'enqueue':
+        enqueue(sys.argv[2])
+    elif len(sys.argv) > 1 and sys.argv[1] == 'backup-end':
+        s = settings()
+        target = os.environ.get('TARGET') or os.environ.get('TARFILE')
+        if target and PATTERN.fullmatch(Path(target).name):
+            if not s['storage_ids'] or os.environ.get('STOREID') in s['storage_ids']:
+                enqueue(target)
+    # Demais fases do vzdump: nenhuma ação.
