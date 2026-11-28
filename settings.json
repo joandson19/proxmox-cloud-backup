@@ -1,0 +1,16 @@
+{
+  "remote": "mega:Proxmox/Backups",
+  "node": "",
+  "bwlimit": "off",
+  "verify_download": false,
+  "storage_ids": [],
+  "remote_keep_last": 1,
+  "remote_hard_delete": true,
+  "remote_prune_dry_run": true,
+  "operation_timeout": 7200,
+  "include_vmids": [],
+  "exclude_vmids": [],
+  "minimum_free_mib": 256,
+  "remote_command_interval": 3,
+  "protect_pending": true
+}
